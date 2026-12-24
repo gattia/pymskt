@@ -292,6 +292,44 @@ def _compute_middle_region_extrusion(
     return extrusion
 
 
+COVERAGE_AREA_METHODS = ("vertex", "area_weighted")
+
+
+def _check_coverage_area_method(area_method):
+    if area_method not in COVERAGE_AREA_METHODS:
+        raise ValueError(
+            f"area_method must be one of {COVERAGE_AREA_METHODS}, got {area_method!r}."
+        )
+
+
+def _area_weighted_coverage_areas(tibia_mesh, binary_mask_cart, binary_mask_men_above):
+    """
+    Sum cartilage and covered-cartilage areas with each triangle weighted by the
+    fraction of its vertices inside the region.
+
+    A triangle with two of three vertices in the region contributes two thirds of
+    its area. This is the same as giving each vertex one third of the area of every
+    triangle around it. Unlike removing every triangle that touches an excluded
+    vertex, boundary triangles are neither all kept nor all dropped, so the result
+    does not shrink as the mesh gets coarser.
+
+    Returns
+    -------
+    tuple of float
+        (cartilage area, covered cartilage area) in mm².
+    """
+    mesh = tibia_mesh if tibia_mesh.is_all_triangles else tibia_mesh.triangulate()
+    faces = np.asarray(mesh.faces).reshape(-1, 4)[:, 1:]
+    cell_areas = mesh.compute_cell_sizes(length=False, area=True, volume=False)["Area"]
+
+    in_cart = np.asarray(binary_mask_cart, dtype=float)
+    in_cart_covered = in_cart * np.asarray(binary_mask_men_above, dtype=float)
+
+    area_cart = float(np.sum(cell_areas * in_cart[faces].mean(axis=1)))
+    area_cart_men = float(np.sum(cell_areas * in_cart_covered[faces].mean(axis=1)))
+    return area_cart, area_cart_men
+
+
 def _get_single_compartment_coverage(
     tibia_mesh,
     meniscus_mesh,
@@ -300,6 +338,7 @@ def _get_single_compartment_coverage(
     side_name,
     scalar_array_name,
     ray_cast_length=10.0,
+    area_method="vertex",
 ):
     """
     Compute meniscal coverage for a single compartment.
@@ -323,6 +362,9 @@ def _get_single_compartment_coverage(
         Name of scalar array containing region labels
     ray_cast_length : float, optional
         Length of rays to cast, by default 20.0 mm
+    area_method : {"vertex", "area_weighted"}, optional
+        How covered and total cartilage areas are summed, by default "vertex".
+        See ``compute_meniscal_coverage`` for the difference.
 
     Returns
     -------
@@ -332,6 +374,8 @@ def _get_single_compartment_coverage(
         - '{side_name}_cart_men_area': covered area (mm²)
         - '{side_name}_cart_area': total cartilage area (mm²)
     """
+    _check_coverage_area_method(area_method)
+
     # Calculate distance from tibia to meniscus along IS direction
     tibia_mesh.calc_distance_to_other_mesh(
         list_other_meshes=[meniscus_mesh],
@@ -346,6 +390,21 @@ def _get_single_compartment_coverage(
 
     tibia_mesh[f"{side_name}_men_above"] = binary_mask_men_above.astype(float)
     tibia_mesh[f"{side_name}_cart"] = binary_mask_cart.astype(float)
+
+    if area_method == "area_weighted":
+        area_cart, area_cart_men = _area_weighted_coverage_areas(
+            tibia_mesh, binary_mask_cart, binary_mask_men_above
+        )
+        if area_cart == 0:
+            raise ValueError(
+                f"Cartilage region is empty (area = 0) for compartment '{side_name}'. "
+                "Cannot compute meniscal coverage. This likely indicates invalid input data."
+            )
+        return {
+            f"{side_name}_cart_men_coverage": (area_cart_men / area_cart) * 100,
+            f"{side_name}_cart_men_area": area_cart_men,
+            f"{side_name}_cart_area": area_cart,
+        }
 
     # Extract cartilage submesh
     tibia_cart = tibia_mesh.copy()
@@ -495,6 +554,7 @@ def compute_meniscal_coverage(
     lateral_cart_label,
     scalar_array_name="labels",
     ray_cast_length=10.0,
+    area_method="vertex",
 ):
     """
     Compute meniscal coverage using superior-inferior ray casting.
@@ -519,11 +579,24 @@ def compute_meniscal_coverage(
         Name of scalar array containing region labels, by default 'labels'
     ray_cast_length : float, optional
         Length of rays to cast in IS direction, by default 20.0 mm
+    area_method : {"vertex", "area_weighted"}, optional
+        How areas are summed, by default "vertex" (unchanged behaviour).
+
+        - "vertex": keep only triangles whose three vertices are all in the region.
+          Triangles on the region boundary are dropped, so both areas are biased low,
+          the covered area more so (a thin band with a long boundary). The bias grows
+          with mesh edge length.
+        - "area_weighted": weight each triangle's area by the fraction of its vertices
+          in the region. Stable across mesh resolutions.
+
+        The two methods return different keys so their values cannot be mixed by
+        accident: "area_weighted" appends ``_area_weighted`` to every key.
 
     Returns
     -------
     dict
-        Dictionary containing coverage metrics:
+        Dictionary containing coverage metrics (with ``area_method="area_weighted"``
+        each key below ends in ``_area_weighted``):
         - 'medial_coverage_percent': percentage of medial cartilage covered by meniscus
         - 'lateral_coverage_percent': percentage of lateral cartilage covered by meniscus
         - 'medial_covered_area_mm2': area of medial cartilage covered (mm²)
@@ -539,6 +612,9 @@ def compute_meniscal_coverage(
     ... )
     >>> print(f"Medial coverage: {results['medial_coverage_percent']:.1f}%")
     """
+    _check_coverage_area_method(area_method)
+    suffix = "" if area_method == "vertex" else f"_{area_method}"
+
     # Compute IS axis
     axes = compute_tibia_axes(tibia_mesh, medial_cart_label, lateral_cart_label, scalar_array_name)
     is_direction = axes["is_axis"]
@@ -556,10 +632,11 @@ def compute_meniscal_coverage(
             side_name="med",
             scalar_array_name=scalar_array_name,
             ray_cast_length=ray_cast_length,
+            area_method=area_method,
         )
-        results["medial_coverage_percent"] = med_coverage["med_cart_men_coverage"]
-        results["medial_covered_area_mm2"] = med_coverage["med_cart_men_area"]
-        results["medial_total_area_mm2"] = med_coverage["med_cart_area"]
+        results[f"medial_coverage_percent{suffix}"] = med_coverage["med_cart_men_coverage"]
+        results[f"medial_covered_area_mm2{suffix}"] = med_coverage["med_cart_men_area"]
+        results[f"medial_total_area_mm2{suffix}"] = med_coverage["med_cart_area"]
 
     # Compute lateral coverage (only if lateral meniscus provided)
     if lateral_meniscus_mesh is not None:
@@ -571,10 +648,11 @@ def compute_meniscal_coverage(
             side_name="lat",
             scalar_array_name=scalar_array_name,
             ray_cast_length=ray_cast_length,
+            area_method=area_method,
         )
-        results["lateral_coverage_percent"] = lat_coverage["lat_cart_men_coverage"]
-        results["lateral_covered_area_mm2"] = lat_coverage["lat_cart_men_area"]
-        results["lateral_total_area_mm2"] = lat_coverage["lat_cart_area"]
+        results[f"lateral_coverage_percent{suffix}"] = lat_coverage["lat_cart_men_coverage"]
+        results[f"lateral_covered_area_mm2{suffix}"] = lat_coverage["lat_cart_men_area"]
+        results[f"lateral_total_area_mm2{suffix}"] = lat_coverage["lat_cart_area"]
 
     return results
 
@@ -588,6 +666,7 @@ def analyze_meniscal_metrics(
     scalar_array_name="labels",
     middle_percentile_range=0.1,
     ray_cast_length=10.0,
+    coverage_area_method="vertex",
 ):
     """
     Comprehensive meniscal analysis computing both extrusion and coverage metrics.
@@ -614,6 +693,9 @@ def analyze_meniscal_metrics(
         Fraction of AP range to use for extrusion measurement, by default 0.1
     ray_cast_length : float, optional
         Length of rays to cast for coverage analysis, by default 20.0 mm
+    coverage_area_method : {"vertex", "area_weighted"}, optional
+        Passed to ``compute_meniscal_coverage`` as ``area_method``, by default "vertex".
+        "area_weighted" coverage keys end in ``_area_weighted``.
 
     Returns
     -------
@@ -663,6 +745,8 @@ def analyze_meniscal_metrics(
     if medial_meniscus_mesh is None and lateral_meniscus_mesh is None:
         raise ValueError("At least one meniscus mesh must be provided")
 
+    _check_coverage_area_method(coverage_area_method)
+
     # Compute extrusion metrics (only for menisci that are present)
     extrusion_results = compute_meniscal_extrusion(
         tibia_mesh,
@@ -683,6 +767,7 @@ def analyze_meniscal_metrics(
         lateral_cart_label,
         scalar_array_name,
         ray_cast_length,
+        area_method=coverage_area_method,
     )
 
     # Combine results

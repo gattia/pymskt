@@ -2454,6 +2454,7 @@ class BoneMesh(Mesh):
         middle_percentile_range=0.1,
         ray_cast_length=20.0,
         force_recompute=False,
+        coverage_area_method="vertex",
     ):
         """
         Compute meniscal extrusion and coverage metrics.
@@ -2480,6 +2481,11 @@ class BoneMesh(Mesh):
             Length of rays to cast for coverage analysis, by default 20.0 mm
         force_recompute : bool, optional
             Force recomputation even if cached results exist, by default False
+        coverage_area_method : {"vertex", "area_weighted"}, optional
+            How coverage areas are summed, by default "vertex" (unchanged behaviour).
+            "area_weighted" weights each triangle by the fraction of its vertices in the
+            region, which removes the low bias of "vertex" on coarse meshes. Its coverage
+            keys end in ``_area_weighted``. See ``compute_meniscal_coverage``.
 
         Returns
         -------
@@ -2517,8 +2523,14 @@ class BoneMesh(Mesh):
         ...     medial_cart_label=2, lateral_cart_label=3
         ... )
         """
-        # Return cached results if available and not forcing recompute
-        if self._meniscal_outcomes is not None and not force_recompute:
+        # Return cached results if available, computed with the same coverage
+        # area method, and not forcing recompute
+        cached_method = getattr(self, "_meniscal_coverage_area_method", "vertex")
+        if (
+            self._meniscal_outcomes is not None
+            and not force_recompute
+            and cached_method == coverage_area_method
+        ):
             return self._meniscal_outcomes
 
         # Check that at least one meniscus is set
@@ -2572,7 +2584,9 @@ class BoneMesh(Mesh):
             scalar_array_name=scalar_array_name,
             middle_percentile_range=middle_percentile_range,
             ray_cast_length=ray_cast_length,
+            coverage_area_method=coverage_area_method,
         )
+        self._meniscal_coverage_area_method = coverage_area_method
 
         return self._meniscal_outcomes
 
@@ -2682,9 +2696,14 @@ class BoneMesh(Mesh):
                     "Ensure menisci are set via set_menisci() with appropriate labels."
                 )
 
-        if "medial_coverage_percent" not in self._meniscal_outcomes:
+        # Outcomes computed with coverage_area_method="area_weighted" store coverage
+        # under a suffixed key; return that value when it is the one computed.
+        key = "medial_coverage_percent"
+        if key not in self._meniscal_outcomes and f"{key}_area_weighted" in self._meniscal_outcomes:
+            key = f"{key}_area_weighted"
+        if key not in self._meniscal_outcomes:
             raise ValueError("Medial meniscus was not included in the analysis")
-        return self._meniscal_outcomes["medial_coverage_percent"]
+        return self._meniscal_outcomes[key]
 
     @property
     def lat_men_coverage(self):
@@ -2718,6 +2737,11 @@ class BoneMesh(Mesh):
                     "Ensure menisci are set via set_menisci() with appropriate labels."
                 )
 
-        if "lateral_coverage_percent" not in self._meniscal_outcomes:
+        # Outcomes computed with coverage_area_method="area_weighted" store coverage
+        # under a suffixed key; return that value when it is the one computed.
+        key = "lateral_coverage_percent"
+        if key not in self._meniscal_outcomes and f"{key}_area_weighted" in self._meniscal_outcomes:
+            key = f"{key}_area_weighted"
+        if key not in self._meniscal_outcomes:
             raise ValueError("Lateral meniscus was not included in the analysis")
-        return self._meniscal_outcomes["lateral_coverage_percent"]
+        return self._meniscal_outcomes[key]
