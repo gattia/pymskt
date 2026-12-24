@@ -12,7 +12,7 @@ from pymskt.image import t2
 PARREC_TEST_DATA_PATH = "data/Par_Rec_T2_Test/T2.PAR"
 
 
-def generate_synthetic_t2_data(shape=(2, 10, 10), tes=None, pds=None, t2s=None, noise_level=0.0):
+def generate_synthetic_t2_data(shape=(2, 10, 10), tes=None, pds=None, t2s=None, noise_level=0.0, rng=None):
     """Generates synthetic multi-echo data with exponential decay."""
     if tes is None:
         tes = np.array([10.0, 20.0, 30.0, 40.0, 50.0])
@@ -32,7 +32,9 @@ def generate_synthetic_t2_data(shape=(2, 10, 10), tes=None, pds=None, t2s=None, 
         data_4d[..., i] = pds * np.exp(-tes[i] / t2s_safe)
 
     if noise_level > 0:
-        noise = np.random.normal(0, noise_level * np.mean(pds), size=data_4d.shape)
+        if rng is None:
+            rng = np.random.default_rng()
+        noise = rng.normal(0, noise_level * np.mean(pds), size=data_4d.shape)
         data_4d += noise
         # Ensure data doesn't go below zero due to noise
         data_4d = np.maximum(data_4d, 0)
@@ -85,7 +87,8 @@ def test_calculate_t2_linear_fit_cutoffs():
     )
 
     # Add noise specifically to one voxel to force low R2
-    noise = np.random.normal(0, 300, size=data_4d[0, 1, 0, :].shape)
+    rng = np.random.default_rng(0)
+    noise = rng.normal(0, 300, size=data_4d[0, 1, 0, :].shape)
     data_4d[0, 1, 0, :] += noise
     data_4d = np.maximum(data_4d, 0)  # Ensure non-negative
 
@@ -629,3 +632,18 @@ def test_calculate_t2_map_parrec():
         # Non-linear map might be all zero if mask is empty or fit fails everywhere in mask
         # We can keep the check, but it might be less strict than for linear
         # assert stats.GetMaximum() > 0, f"Nonlinear {map_name} appears to be all zeros"
+
+
+def test_generate_synthetic_t2_data_seeded_rng_is_reproducible():
+    """Same seeded RNG gives identical noisy data; a different seed differs."""
+    data_a, _, _, _ = generate_synthetic_t2_data(
+        noise_level=0.1, rng=np.random.default_rng(42)
+    )
+    data_b, _, _, _ = generate_synthetic_t2_data(
+        noise_level=0.1, rng=np.random.default_rng(42)
+    )
+    data_c, _, _, _ = generate_synthetic_t2_data(
+        noise_level=0.1, rng=np.random.default_rng(43)
+    )
+    np.testing.assert_array_equal(data_a, data_b)
+    assert not np.array_equal(data_a, data_c)
